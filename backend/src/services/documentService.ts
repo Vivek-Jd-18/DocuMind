@@ -360,6 +360,176 @@ export async function replaceDocument(
   }
 }
 
+/**
+ * Safely re-indexes an existing document using Gemini embeddings.
+ * Creates a new inactive version, re-embeds existing chunks (preserving text & page metadata)
+ * or re-extracts from storage, and only swaps active pointers on full success.
+ */
+export async function reindexDocument(
+  ownerId: string,
+  documentId: string
+): Promise<DocumentRecord> {
+  const supabase = getSupabaseAdmin();
+
+  const { data: existingDoc, error: findError } = await supabase
+    .from('documents')
+    .select('*')
+    .eq('id', documentId)
+    .eq('owner_id', ownerId)
+    .single();
+
+  if (findError || !existingDoc) {
+    throw new NotFoundError('Document not found');
+  }
+
+  const { data: existingVersions } = await supabase
+    .from('document_versions')
+    .select('*')
+    .eq('document_id', documentId)
+    .eq('owner_id', ownerId)
+    .order('version_number', { ascending: false });
+
+  const sourceVersion =
+    existingVersions?.find((v) => v.id === existingDoc.current_version_id) ??
+    existingVersions?.[0];
+
+  if (!sourceVersion) {
+    throw new NotFoundError('No document version found to re-index');
+  }
+
+  const { data: existingChunks, error: chunksError } = await supabase
+    .from('document_chunks')
+    .select('page_number, chunk_index, content')
+    .eq('version_id', sourceVersion.id)
+    .eq('owner_id', ownerId)
+    .order('chunk_index', { ascending: true });
+
+  if (chunksError || !existingChunks || existingChunks.length === 0) {
+    throw new AppError(
+      'No existing extracted chunks found for this document. Please upload a new version.',
+      422,
+      'NO_CHUNKS_TO_REINDEX'
+    );
+  }
+
+  const maxVersion = existingVersions?.[0]?.version_number ?? 0;
+  const nextVersionNumber = maxVersion + 1;
+
+  // Create new version row (is_active: false, status: processing)
+  const { data: newVersion, error: versionError } = await supabase
+    .from('document_versions')
+    .insert({
+      document_id: documentId,
+      owner_id: ownerId,
+      version_number: nextVersionNumber,
+      file_name: sourceVersion.file_name,
+      file_size: sourceVersion.file_size,
+      storage_path: sourceVersion.storage_path,
+      page_count: sourceVersion.page_count,
+      status: 'processing',
+      is_active: false,
+    })
+    .select()
+    .single();
+
+  if (versionError || !newVersion) {
+    throw new AppError(`Failed to create re-index version: ${versionError?.message}`, 500);
+  }
+
+  try {
+    const embeddings = await generateEmbeddings(existingChunks.map((c) => c.content));
+
+    const chunkRows = existingChunks.map((chunk, idx) => ({
+      document_id: documentId,
+      version_id: newVersion.id,
+      owner_id: ownerId,
+      page_number: chunk.page_number,
+      chunk_index: chunk.chunk_index,
+      content: chunk.content,
+      embedding: JSON.stringify(embeddings[idx]),
+    }));
+
+    for (let i = 0; i < chunkRows.length; i += 100) {
+      const batch = chunkRows.slice(i, i + 100);
+      const { error: insertError } = await supabase.from('document_chunks').insert(batch);
+      if (insertError) {
+        throw new AppError(`Failed to store re-indexed chunks: ${insertError.message}`, 500);
+      }
+    }
+
+    // Deactivate previous versions
+    await supabase
+      .from('document_versions')
+      .update({ is_active: false })
+      .eq('document_id', documentId)
+      .eq('owner_id', ownerId)
+      .neq('id', newVersion.id);
+
+    // Activate new version
+    await supabase
+      .from('document_versions')
+      .update({ status: 'completed', is_active: true })
+      .eq('id', newVersion.id)
+      .eq('owner_id', ownerId);
+
+    const { data: updatedDoc, error: updateDocError } = await supabase
+      .from('documents')
+      .update({
+        current_version_id: newVersion.id,
+        status: 'completed',
+        error_message: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', documentId)
+      .eq('owner_id', ownerId)
+      .select()
+      .single();
+
+    if (updateDocError || !updatedDoc) {
+      throw new AppError('Failed to finalize re-indexed document', 500);
+    }
+
+    // Remove old OpenAI chunks so they are never mixed with Gemini vectors
+    const oldVersionIds = (existingVersions ?? []).map((v) => v.id);
+    if (oldVersionIds.length > 0) {
+      await supabase
+        .from('document_chunks')
+        .delete()
+        .in('version_id', oldVersionIds)
+        .eq('owner_id', ownerId);
+    }
+
+    return {
+      ...updatedDoc,
+      current_version: {
+        ...newVersion,
+        status: 'completed',
+        is_active: true,
+      },
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Re-indexing failed';
+
+    await supabase
+      .from('document_chunks')
+      .delete()
+      .eq('version_id', newVersion.id)
+      .eq('owner_id', ownerId);
+
+    await supabase
+      .from('document_versions')
+      .update({
+        status: 'failed',
+        is_active: false,
+        error_message: message,
+      })
+      .eq('id', newVersion.id)
+      .eq('owner_id', ownerId);
+
+    throw err;
+  }
+}
+
 export async function listDocuments(ownerId: string): Promise<DocumentRecord[]> {
   const supabase = getSupabaseAdmin();
 

@@ -19,6 +19,7 @@ frontend/out/
 frontend/build/
 dist/
 build/
+*.tsbuildinfo
 
 # Logs
 npm-debug.log*

@@ -114,3 +114,18 @@ export async function deleteDocumentHandler(
     next(err);
   }
 }
+
+export async function reindexDocumentHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.user) throw new UnauthorizedError();
+    const documentId = uuidSchema.parse(req.params.id);
+    const document = await documentService.reindexDocument(req.user.id, documentId);
+    res.status(200).json({ document });
+  } catch (err) {
+    next(err);
+  }
+}

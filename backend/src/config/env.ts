@@ -17,9 +17,11 @@ const envSchema = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1, 'SUPABASE_SERVICE_ROLE_KEY is required'),
   SUPABASE_STORAGE_BUCKET: z.string().min(1).default('documents'),
 
-  OPENAI_API_KEY: z.string().min(1, 'OPENAI_API_KEY is required'),
-  OPENAI_EMBEDDING_MODEL: z.string().min(1).default('text-embedding-3-small'),
-  OPENAI_CHAT_MODEL: z.string().min(1).default('gpt-4o-mini'),
+  AI_PROVIDER: z.enum(['gemini']).default('gemini'),
+  GEMINI_API_KEY: z.string().min(1, 'GEMINI_API_KEY is required'),
+  GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
+  GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
+  GEMINI_EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().default(1536),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;

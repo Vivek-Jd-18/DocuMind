@@ -1,5 +1,5 @@
 import { getSupabaseAdmin } from '../config/supabase.js';
-import { getOpenAI } from '../config/openai.js';
+import { getGemini, mapGeminiError } from '../config/gemini.js';
 import { getEnv } from '../config/env.js';
 import { generateSingleEmbedding } from './embeddingService.js';
 import { ChatResponse, Citation, MatchedChunk } from '../types/index.js';
@@ -23,7 +23,7 @@ const INSUFFICIENT_EVIDENCE_MESSAGE =
 
 export async function askQuestion(ownerId: string, question: string): Promise<ChatResponse> {
   const supabase = getSupabaseAdmin();
-  const openai = getOpenAI();
+  const ai = getGemini();
   const env = getEnv();
 
   // 1. Generate embedding for the user's question
@@ -62,18 +62,22 @@ export async function askQuestion(ownerId: string, question: string): Promise<Ch
 
   const userPrompt = `${contextBlocks}\n\n<user_question>\n${question}\n</user_question>`;
 
-  // 5. Generate grounded answer
-  const completion = await openai.chat.completions.create({
-    model: env.OPENAI_CHAT_MODEL,
-    temperature: 0.1,
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: userPrompt },
-    ],
-  });
+  // 5. Generate grounded answer using Gemini
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: env.GEMINI_CHAT_MODEL,
+      contents: userPrompt,
+      config: {
+        systemInstruction: SYSTEM_PROMPT,
+        temperature: 0.1,
+      },
+    });
+  } catch (err) {
+    throw mapGeminiError(err, 'Answer generation failed');
+  }
 
-  const answer =
-    completion.choices[0]?.message?.content?.trim() || INSUFFICIENT_EVIDENCE_MESSAGE;
+  const answer = response.text?.trim() || INSUFFICIENT_EVIDENCE_MESSAGE;
 
   const isInsufficient =
     answer.toLowerCase().includes('cannot find sufficient evidence') ||

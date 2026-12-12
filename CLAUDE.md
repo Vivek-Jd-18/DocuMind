@@ -1,5 +1,8 @@
 # CLAUDE.md — AI Development Instructions
 
+## Tools Used
+- **AI Coding Assistant**: Antigravity (Gemini) for full-stack scaffolding, TypeScript implementation, SQL migrations, and automated testing.
+
 ## Project Overview
 ViralLens is a full-stack RAG ("Chat With Your Documents") application built with:
 - **Frontend**: Next.js (App Router), React, TypeScript, Tailwind CSS

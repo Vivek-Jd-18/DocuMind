@@ -1,13 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
+import { generateEmbeddings } from '../src/services/embeddingService.js';
 
-// Mock Supabase and OpenAI so API & security tests run deterministically without external credentials
+// Mock Supabase and Google Gemini so API & security tests run deterministically without external credentials
 const mockGetUser = vi.fn();
 const mockRpc = vi.fn();
 const mockFrom = vi.fn();
-const mockEmbeddingsCreate = vi.fn();
-const mockChatCreate = vi.fn();
+const mockEmbedContent = vi.fn();
+const mockGenerateContent = vi.fn();
 
 vi.mock('../src/config/supabase.js', () => ({
   getSupabaseAdmin: () => ({
@@ -23,11 +24,13 @@ vi.mock('../src/config/supabase.js', () => ({
   }),
 }));
 
-vi.mock('../src/config/openai.js', () => ({
-  getOpenAI: () => ({
-    embeddings: { create: mockEmbeddingsCreate },
-    chat: { completions: { create: mockChatCreate } },
-  }),
+vi.mock('@google/genai', () => ({
+  GoogleGenAI: vi.fn().mockImplementation(() => ({
+    models: {
+      embedContent: mockEmbedContent,
+      generateContent: mockGenerateContent,
+    },
+  })),
 }));
 
 vi.mock('../src/config/env.js', () => ({
@@ -40,13 +43,57 @@ vi.mock('../src/config/env.js', () => ({
     SUPABASE_ANON_KEY: 'anon',
     SUPABASE_SERVICE_ROLE_KEY: 'service',
     SUPABASE_STORAGE_BUCKET: 'documents',
-    OPENAI_API_KEY: 'sk-test',
-    OPENAI_EMBEDDING_MODEL: 'text-embedding-3-small',
-    OPENAI_CHAT_MODEL: 'gpt-4o-mini',
+    AI_PROVIDER: 'gemini',
+    GEMINI_API_KEY: 'test-gemini-key',
+    GEMINI_CHAT_MODEL: 'gemini-3.5-flash-lite',
+    GEMINI_EMBEDDING_MODEL: 'gemini-embedding-001',
+    GEMINI_EMBEDDING_DIMENSIONS: 1536,
   }),
 }));
 
-describe('Express API Security, Validation, and RAG', () => {
+const make1536Vector = (fill = 0.1) => Array.from({ length: 1536 }, () => fill);
+
+describe('Gemini Embedding Service (Mocked)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('generates 1536-dimensional embeddings using gemini-embedding-001', async () => {
+    mockEmbedContent.mockResolvedValue({
+      embeddings: [{ values: make1536Vector(0.25) }],
+    });
+
+    const result = await generateEmbeddings(['Hello world']);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toHaveLength(1536);
+    expect(mockEmbedContent).toHaveBeenCalledWith({
+      model: 'gemini-embedding-001',
+      contents: ['Hello world'],
+      config: { outputDimensionality: 1536 },
+    });
+  });
+
+  it('rejects embeddings with unexpected dimensions', async () => {
+    mockEmbedContent.mockResolvedValue({
+      embeddings: [{ values: [0.1, 0.2, 0.3] }],
+    });
+
+    await expect(generateEmbeddings(['Hello'])).rejects.toThrow(
+      'Invalid embedding dimensions: expected 1536, received 3'
+    );
+  });
+
+  it('maps Gemini quota errors to a clear 429 error', async () => {
+    mockEmbedContent.mockRejectedValue(new Error('RESOURCE_EXHAUSTED: quota exceeded'));
+
+    await expect(generateEmbeddings(['Hello'])).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'GEMINI_QUOTA_EXCEEDED',
+    });
+  });
+});
+
+describe('Express API Security, Validation, Gemini RAG, and Re-indexing (Mocked)', () => {
   const app = createApp();
 
   beforeEach(() => {
@@ -123,8 +170,8 @@ describe('Express API Security, Validation, and RAG', () => {
       data: { user: { id: 'user-a-uuid', email: 'a@example.com' } },
       error: null,
     });
-    mockEmbeddingsCreate.mockResolvedValue({
-      data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }],
+    mockEmbedContent.mockResolvedValue({
+      embeddings: [{ values: make1536Vector(0.1) }],
     });
     mockRpc.mockResolvedValue({ data: [], error: null });
 
@@ -144,13 +191,13 @@ describe('Express API Security, Validation, and RAG', () => {
     );
   });
 
-  it('returns grounded answer and citations from retrieved chunks', async () => {
+  it('returns grounded Gemini answer and citations from retrieved chunks', async () => {
     mockGetUser.mockResolvedValue({
       data: { user: { id: 'user-a-uuid', email: 'a@example.com' } },
       error: null,
     });
-    mockEmbeddingsCreate.mockResolvedValue({
-      data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }],
+    mockEmbedContent.mockResolvedValue({
+      embeddings: [{ values: make1536Vector(0.2) }],
     });
     mockRpc.mockResolvedValue({
       data: [
@@ -168,14 +215,8 @@ describe('Express API Security, Validation, and RAG', () => {
       ],
       error: null,
     });
-    mockChatCreate.mockResolvedValue({
-      choices: [
-        {
-          message: {
-            content: 'Total Q3 revenue was $4.2 million [Source: Q3_Report.pdf, Page 4].',
-          },
-        },
-      ],
+    mockGenerateContent.mockResolvedValue({
+      text: 'Total Q3 revenue was $4.2 million [Source: Q3_Report.pdf, Page 4].',
     });
 
     const res = await request(app)
@@ -192,5 +233,62 @@ describe('Express API Security, Validation, and RAG', () => {
       fileName: 'Q3_Report.pdf',
       pageNumber: 4,
     });
+  });
+
+  it('returns clear error when Gemini chat generation fails', async () => {
+    mockGetUser.mockResolvedValue({
+      data: { user: { id: 'user-a-uuid', email: 'a@example.com' } },
+      error: null,
+    });
+    mockEmbedContent.mockResolvedValue({
+      embeddings: [{ values: make1536Vector(0.2) }],
+    });
+    mockRpc.mockResolvedValue({
+      data: [
+        {
+          chunk_id: 'chunk-1',
+          document_id: 'doc-1',
+          version_id: 'ver-1',
+          document_title: 'Q3_Report.pdf',
+          file_name: 'Q3_Report.pdf',
+          page_number: 4,
+          chunk_index: 0,
+          content: 'Total Q3 revenue was $4.2 million.',
+          similarity: 0.89,
+        },
+      ],
+      error: null,
+    });
+    mockGenerateContent.mockRejectedValue(new Error('API_KEY_INVALID'));
+
+    const res = await request(app)
+      .post('/api/chat')
+      .set('Authorization', 'Bearer valid-token')
+      .send({ question: 'What was Q3 revenue?' });
+
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('GEMINI_INVALID_KEY');
+  });
+
+  it('rejects re-indexing when document is not owned by user', async () => {
+    mockGetUser.mockResolvedValue({
+      data: { user: { id: 'user-b-uuid', email: 'b@example.com' } },
+      error: null,
+    });
+    mockFrom.mockReturnValue({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            single: vi.fn().mockResolvedValue({ data: null, error: new Error('Not found') }),
+          }),
+        }),
+      }),
+    });
+
+    const res = await request(app)
+      .post('/api/documents/11111111-1111-4111-8111-111111111111/reindex')
+      .set('Authorization', 'Bearer valid-token');
+
+    expect(res.status).toBe(404);
   });
 });
