@@ -21,14 +21,17 @@ export default function AppWorkspacePage() {
   const [authChecking, setAuthChecking] = useState(true);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [docsLoading, setDocsLoading] = useState(true);
+  const [docsError, setDocsError] = useState<string | null>(null);
 
   const loadDocuments = useCallback(async () => {
     setDocsLoading(true);
+    setDocsError(null);
     try {
       const docs = await fetchDocuments();
       setDocuments(docs);
     } catch (err) {
-      console.error('Failed to load documents:', err);
+      const message = err instanceof Error ? err.message : 'Failed to load documents';
+      setDocsError(message);
     } finally {
       setDocsLoading(false);
     }
@@ -110,6 +113,11 @@ export default function AppWorkspacePage() {
       </header>
 
       <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 sm:p-6 lg:grid-cols-12">
+        {docsError && (
+          <div className="lg:col-span-12 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            {docsError}
+          </div>
+        )}
         <section className="lg:col-span-4 lg:h-[calc(100vh-7rem)]">
           <DocumentList
             documents={documents}
